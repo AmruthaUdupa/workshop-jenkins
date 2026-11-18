@@ -1,0 +1,61 @@
+@Library('workshop-jenkins-ci') _
+
+properties([
+    disableConcurrentBuilds(),
+    parameters([
+        string(name: 'APP_REPO', defaultValue: 'Darshanbc/canteen-api-demo',
+               description: 'GitHub owner/repository for the application or its workshop fork'),
+        string(name: 'APP_BRANCH', defaultValue: 'main',
+               description: 'Application branch to build, such as feature/team-01-starter-menu')
+    ])
+])
+
+def appRepo = params.APP_REPO?.trim() ?: 'Darshanbc/canteen-api-demo'
+def appBranch = params.APP_BRANCH?.trim() ?: 'main'
+if (!(appRepo ==~ /[A-Za-z0-9-]+\/[A-Za-z0-9._-]+/)) {
+    error 'APP_REPO must be a GitHub owner/repository pair.'
+}
+if (appBranch.startsWith('-') || !(appBranch ==~ /[A-Za-z0-9._\/-]+/)) {
+    error 'APP_BRANCH must be a Git branch name.'
+}
+
+def appUrl = "https://github.com/${appRepo}.git"
+
+node('linux-ci') {
+    dir('app') {
+        def appCommit
+        stage('Checkout application') {
+            deleteDir()
+            git branch: appBranch, url: appUrl
+            appCommit = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+            echo "Application commit: ${appCommit}"
+        }
+
+        def passed = false
+        try {
+            publishGitHubStatus(appUrl, appCommit, 'PENDING', 'Jenkins build is running')
+            stage('Build and test in Docker') {
+                withEnv(["APP_IMAGE=canteen-api:${appCommit}"]) {
+                    sh '''
+                        if grep -Fxq 'RUN mvn clean package -DskipTests' Dockerfile; then
+                            # Older workshop branches skip tests in their Dockerfile.
+                            build_file=$(mktemp)
+                            trap 'rm -f "$build_file"' EXIT
+                            sed 's/^RUN mvn clean package -DskipTests$/RUN mvn -B clean verify/' Dockerfile > "$build_file"
+                            docker build --progress=plain --file - --tag "$APP_IMAGE" . < "$build_file"
+                        else
+                            docker build --progress=plain --tag "$APP_IMAGE" .
+                        fi
+                    '''
+                    echo "Built image: canteen-api:${appCommit}"
+                }
+            }
+            passed = currentBuild.currentResult == 'SUCCESS'
+        } finally {
+            stage('Report to GitHub') {
+                publishGitHubStatus(appUrl, appCommit, passed ? 'SUCCESS' : 'FAILURE',
+                                    passed ? 'Jenkins build and tests passed' : 'Jenkins build or tests did not pass')
+            }
+        }
+    }
+}
