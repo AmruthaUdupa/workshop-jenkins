@@ -1,6 +1,7 @@
 @Library('workshop-jenkins-ci') _
 
 properties([
+    disableConcurrentBuilds(),
     parameters([
         string(name: 'APP_REPO', defaultValue: 'Darshanbc/canteen-api-demo',
                description: 'GitHub owner/repository for the application or its workshop fork'),
@@ -18,19 +19,33 @@ if (appBranch.startsWith('-') || !(appBranch ==~ /[A-Za-z0-9._\/-]+/)) {
     error 'APP_BRANCH must be a Git branch name.'
 }
 
+def appUrl = "https://github.com/${appRepo}.git"
+
 node('linux-ci') {
     dir('app') {
+        def appCommit
         stage('Checkout application') {
             deleteDir()
-            git branch: appBranch, url: "https://github.com/${appRepo}.git"
-            sh 'git log -1 --format="Application commit: %H %s"'
+            git branch: appBranch, url: appUrl
+            appCommit = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+            echo "Application commit: ${appCommit}"
         }
 
-        stage('Build and test') {
-            try {
-                mavenVerify()
-            } finally {
-                junit testResults: 'target/surefire-reports/*.xml', allowEmptyResults: true
+        def passed = false
+        try {
+            publishGitHubStatus(appUrl, appCommit, 'PENDING', 'Jenkins build is running')
+            stage('Build and test') {
+                try {
+                    mavenVerify()
+                } finally {
+                    junit testResults: 'target/surefire-reports/*.xml', allowEmptyResults: true
+                }
+            }
+            passed = currentBuild.currentResult == 'SUCCESS'
+        } finally {
+            stage('Report to GitHub') {
+                publishGitHubStatus(appUrl, appCommit, passed ? 'SUCCESS' : 'FAILURE',
+                                    passed ? 'Jenkins build and tests passed' : 'Jenkins build or tests did not pass')
             }
         }
     }
