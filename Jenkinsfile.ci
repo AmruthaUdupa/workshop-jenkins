@@ -1,0 +1,37 @@
+@Library('workshop-jenkins-ci') _
+
+properties([
+    parameters([
+        string(name: 'APP_REPO', defaultValue: 'Darshanbc/canteen-api-demo',
+               description: 'GitHub owner/repository for the application or its workshop fork'),
+        string(name: 'APP_BRANCH', defaultValue: 'main',
+               description: 'Application branch to build, such as feature/team-01-starter-menu')
+    ])
+])
+
+def appRepo = params.APP_REPO?.trim() ?: 'Darshanbc/canteen-api-demo'
+def appBranch = params.APP_BRANCH?.trim() ?: 'main'
+if (!(appRepo ==~ /[A-Za-z0-9-]+\/[A-Za-z0-9._-]+/)) {
+    error 'APP_REPO must be a GitHub owner/repository pair.'
+}
+if (appBranch.startsWith('-') || !(appBranch ==~ /[A-Za-z0-9._\/-]+/)) {
+    error 'APP_BRANCH must be a Git branch name.'
+}
+
+node('linux-ci') {
+    dir('app') {
+        stage('Checkout application') {
+            deleteDir()
+            git branch: appBranch, url: "https://github.com/${appRepo}.git"
+            sh 'git log -1 --format="Application commit: %H %s"'
+        }
+
+        stage('Build and test') {
+            try {
+                mavenVerify()
+            } finally {
+                junit testResults: 'target/surefire-reports/*.xml', allowEmptyResults: true
+            }
+        }
+    }
+}
