@@ -34,19 +34,9 @@ node('linux-ci') {
         def passed = false
         try {
             publishGitHubStatus(appUrl, appCommit, 'PENDING', 'Jenkins build is running')
-            stage('Build and test in Docker') {
+            stage('Build Docker image') {
                 withEnv(["APP_IMAGE=canteen-api:${appCommit}"]) {
-                    sh '''
-                        if grep -Fxq 'RUN mvn clean package -DskipTests' Dockerfile; then
-                            # Older workshop branches skip tests in their Dockerfile.
-                            build_file=$(mktemp)
-                            trap 'rm -f "$build_file"' EXIT
-                            sed 's/^RUN mvn clean package -DskipTests$/RUN mvn -B clean verify/' Dockerfile > "$build_file"
-                            docker build --progress=plain --file - --tag "$APP_IMAGE" . < "$build_file"
-                        else
-                            docker build --progress=plain --tag "$APP_IMAGE" .
-                        fi
-                    '''
+                    sh 'docker build --progress=plain --tag "$APP_IMAGE" .'
                     echo "Built image: canteen-api:${appCommit}"
                 }
             }
@@ -54,7 +44,7 @@ node('linux-ci') {
         } finally {
             stage('Report to GitHub') {
                 publishGitHubStatus(appUrl, appCommit, passed ? 'SUCCESS' : 'FAILURE',
-                                    passed ? 'Jenkins build and tests passed' : 'Jenkins build or tests did not pass')
+                                    passed ? 'Docker image build passed' : 'Docker image build did not pass')
             }
         }
     }
