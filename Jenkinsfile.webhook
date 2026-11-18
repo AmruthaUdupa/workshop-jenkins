@@ -1,0 +1,106 @@
+properties([
+    disableConcurrentBuilds(),
+    pipelineTriggers([
+        [$class: 'GenericTrigger',
+         genericVariables: [
+             [key: 'PR_ACTION', value: '$.action'],
+             [key: 'PR_NUMBER', value: '$.number'],
+             [key: 'PR_REPO', value: '$.repository.full_name'],
+             [key: 'PR_BASE', value: '$.pull_request.base.ref'],
+             [key: 'PR_HEAD_SHA', value: '$.pull_request.head.sha'],
+             [key: 'PR_MERGED', value: '$.pull_request.merged'],
+             [key: 'PR_MERGE_SHA', value: '$.pull_request.merge_commit_sha']
+         ],
+         tokenCredentialId: 'workshop-pr-webhook-token',
+         causeString: 'GitHub pull request webhook',
+         printContributedVariables: false,
+         printPostContent: false,
+         silentResponse: true,
+         regexpFilterText: '$PR_ACTION:$PR_MERGED:$PR_BASE',
+         regexpFilterExpression: '^(?:(?:opened|reopened|synchronize):false|closed:true):main$']
+    ])
+])
+
+if (currentBuild.getBuildCauses('org.jenkinsci.plugins.gwt.GenericCause').isEmpty()) {
+    echo 'Webhook trigger registered. Send a GitHub pull request event to run the pipeline.'
+    return
+}
+
+def appRepo = env.WORKSHOP_APP_REPO?.trim() ?: 'Darshanbc/canteen-api-demo'
+def isRelease = env.PR_ACTION == 'closed' && env.PR_MERGED == 'true'
+def isValidation = env.PR_ACTION in ['opened', 'reopened', 'synchronize'] && env.PR_MERGED == 'false'
+if (env.PR_REPO != appRepo || env.PR_BASE != 'main' || !(isRelease || isValidation)) {
+    echo 'Ignored event outside the configured repository, target branch, or PR actions.'
+    return
+}
+
+def prNumber = env.PR_NUMBER ?: ''
+def commit = (isRelease ? env.PR_MERGE_SHA : env.PR_HEAD_SHA) ?: ''
+if (!(appRepo ==~ /[A-Za-z0-9-]+\/[A-Za-z0-9._-]+/) ||
+    !(prNumber ==~ /[1-9][0-9]*/) || !(commit ==~ /[0-9a-f]{40}/)) {
+    error 'Invalid repository, pull request number, or commit SHA.'
+}
+
+def sourceRef = isRelease ? 'refs/heads/main' : "refs/pull/${prNumber}/head"
+def checkoutRef = 'refs/remotes/origin/workshop-event'
+
+node(isRelease ? 'linux-ecr-release' : 'linux-ci') {
+    dir('app') {
+        stage('Check out event commit') {
+            deleteDir()
+            checkout([$class: 'GitSCM',
+                      branches: [[name: commit]],
+                      userRemoteConfigs: [[url: "https://github.com/${appRepo}.git",
+                                           refspec: "+${sourceRef}:${checkoutRef}"]],
+                      extensions: [[$class: 'CloneOption', honorRefspec: true, noTags: true, shallow: false]]])
+            withEnv(["APP_COMMIT=${commit}", "EVENT_REF=${checkoutRef}"]) {
+                sh '''
+                    test "$(git rev-parse HEAD)" = "$APP_COMMIT"
+                    git merge-base --is-ancestor "$APP_COMMIT" "$EVENT_REF"
+                '''
+            }
+        }
+
+        if (!isRelease) {
+            stage('Validate PR image') {
+                sh 'docker buildx build --progress=plain --output=type=cacheonly .'
+            }
+            return
+        }
+
+        stage('Build and publish to ECR') {
+            if (!env.WORKSHOP_ECR_REPOSITORY_URI || !env.AWS_REGION) {
+                error 'Set WORKSHOP_ECR_REPOSITORY_URI and AWS_REGION on the release agent.'
+            }
+            withEnv(["APP_COMMIT=${commit}"]) {
+                sh '''#!/usr/bin/env bash
+set -euo pipefail
+registry=${WORKSHOP_ECR_REPOSITORY_URI%%/*}
+repository=${WORKSHOP_ECR_REPOSITORY_URI#*/}
+if [[ ! "$registry" =~ ^[0-9]{12}[.]dkr[.]ecr[.][a-z0-9-]+[.]amazonaws[.]com([.]cn)?$ ]] ||
+   [[ "$repository" == "$WORKSHOP_ECR_REPOSITORY_URI" || ! "$repository" =~ ^[a-z0-9][a-z0-9._/-]*$ ]]; then
+    echo 'Use an ECR repository URI without a scheme or tag.' >&2
+    exit 1
+fi
+image="$WORKSHOP_ECR_REPOSITORY_URI:$APP_COMMIT"
+digest=$(aws ecr batch-get-image --region "$AWS_REGION" \
+    --repository-name "$repository" --registry-id "${registry%%.*}" --image-ids "imageTag=$APP_COMMIT" \
+    --query 'images[0].imageId.imageDigest' --output text)
+if [[ "$digest" == sha256:* ]]; then
+    echo "Already published: $image ($digest)"
+    exit 0
+fi
+
+export DOCKER_CONFIG
+DOCKER_CONFIG=$(mktemp -d)
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+docker build --progress=plain --tag "$image" .
+aws ecr get-login-password --region "$AWS_REGION" |
+    docker login --username AWS --password-stdin "$registry"
+docker push "$image"
+echo "Published: $image"
+'''
+            }
+        }
+    }
+}
