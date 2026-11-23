@@ -1,0 +1,69 @@
+properties([
+    disableConcurrentBuilds(),
+    parameters([
+        string(name: 'IMAGE_TAG', defaultValue: '', trim: true,
+               description: 'Existing ECR image tag. Leave blank when initializing the job.')
+    ]),
+    pipelineTriggers([
+        [$class: 'GenericTrigger',
+         genericHeaderVariables: [[key: 'X-GitHub-Event', regexpFilter: '']],
+         genericVariables: [
+             [key: 'RELEASE_ACTION', value: '$.action'],
+             [key: 'RELEASE_REPO', value: '$.repository.full_name'],
+             [key: 'RELEASE_TAG', value: '$.release.tag_name'],
+             [key: 'RELEASE_DRAFT', value: '$.release.draft'],
+             [key: 'RELEASE_PRERELEASE', value: '$.release.prerelease']
+         ],
+         tokenCredentialId: 'workshop-release-webhook-token',
+         causeString: 'GitHub published release',
+         printContributedVariables: false,
+         printPostContent: false,
+         silentResponse: true,
+         regexpFilterText: '$x_github_event:$RELEASE_ACTION:$RELEASE_DRAFT:$RELEASE_PRERELEASE',
+         regexpFilterExpression: '^release:published:false:false$']
+    ])
+])
+
+def appRepo = env.WORKSHOP_APP_REPO?.trim() ?: 'Darshanbc/canteen-api-demo'
+def fromWebhook = !currentBuild.getBuildCauses('org.jenkinsci.plugins.gwt.GenericCause').isEmpty()
+def imageTag = params.IMAGE_TAG?.trim() ?: ''
+def releaseTag = ''
+
+if (fromWebhook) {
+    if (env.RELEASE_REPO != appRepo || env.RELEASE_ACTION != 'published' ||
+        env.RELEASE_DRAFT != 'false' || env.RELEASE_PRERELEASE != 'false') {
+        echo 'Ignored event outside the configured repository or published release filter.'
+        return
+    }
+    releaseTag = env.RELEASE_TAG ?: ''
+    if (!(releaseTag ==~ /[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}/)) {
+        error 'The release must have a valid Git tag.'
+    }
+} else if (!imageTag) {
+    echo 'CD trigger registered. Run with IMAGE_TAG or publish a GitHub release.'
+    return
+} else if (!(imageTag ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}/)) {
+    error 'IMAGE_TAG must be a valid ECR image tag.'
+}
+
+if (!(appRepo ==~ /[A-Za-z0-9-]+\/[A-Za-z0-9._-]+/)) {
+    error 'WORKSHOP_APP_REPO must be a GitHub owner/repository.'
+}
+
+node('linux-eks-deploy') {
+    timeout(time: 20, unit: 'MINUTES') {
+        deleteDir()
+        stage('Check out CD and platform configuration') {
+            checkout scm
+            dir('platform') {
+                git branch: 'alb-with-lbc-deployment',
+                    url: 'https://github.com/Darshanbc/devops-workshop-platform.git'
+            }
+        }
+        withEnv(["CD_APP_REPO=${appRepo}", "CD_RELEASE_TAG=${releaseTag}", "CD_IMAGE_TAG=${imageTag}"]) {
+            stage('Resolve ECR digest and deploy to EKS') {
+                sh 'bash scripts/deploy-canteen-api.sh platform/canteen-api.yaml'
+            }
+        }
+    }
+}
