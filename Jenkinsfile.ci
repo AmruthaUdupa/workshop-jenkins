@@ -3,9 +3,9 @@
 properties([
     disableConcurrentBuilds(),
     parameters([
-        string(name: 'AmruthaUdupa/canteen-api-demo', defaultValue: 'Darshanbc/canteen-api-demo',
+        string(name: 'APP_REPO', defaultValue: 'AmruthaUdupa/canteen-api-demo',
                description: 'GitHub owner/repository for the application or its workshop fork'),
-        string(name: 'feature/version1-starter-menu', defaultValue: 'main',
+        string(name: 'APP_BRANCH', defaultValue: 'feature/version1-starter-menu',
                description: 'Application branch to build, such as feature/team-01-starter-menu')
     ])
 ])
